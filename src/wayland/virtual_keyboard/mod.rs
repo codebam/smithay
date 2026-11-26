@@ -63,6 +63,8 @@
 //! VirtualKeyboardManagerState::new::<State, _>(&display_handle, |_client| true);
 //! ```
 
+use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::os::unix::io::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -383,29 +385,158 @@ where
     }
 }
 
+/// A textual XKB keymap is small compared with the buffers clients normally
+/// send. Keep a hostile client from turning one request into an unbounded
+/// allocation or parser run.
+const MAX_KEYMAP_SIZE: usize = 1024 * 1024;
+
 /// Compile a client-supplied `xkb_v1` keymap, returning it if valid.
 fn compile_keymap(fd: OwnedFd, size: usize) -> Option<xkb::Keymap> {
-    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    // SAFETY: we can map the keymap into the memory.
-    let keymap = match unsafe {
-        xkb::Keymap::new_from_fd(
-            &context,
-            fd,
-            size,
-            xkb::KEYMAP_FORMAT_TEXT_V1,
-            xkb::KEYMAP_COMPILE_NO_FLAGS,
-        )
-    } {
-        Ok(Some(keymap)) => keymap,
-        Ok(None) => {
-            warn!("Failed to compile virtual keyboard keymap");
+    if size == 0 || size > MAX_KEYMAP_SIZE {
+        warn!("Invalid virtual keyboard keymap size: {size}");
+        return None;
+    }
+
+    let file = File::from(fd);
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(err) => {
+            warn!("Failed to inspect virtual keyboard keymap: {err}");
             return None;
         }
+    };
+    if !metadata.file_type().is_file() || metadata.len() < size as u64 {
+        warn!("Invalid virtual keyboard keymap descriptor or length");
+        return None;
+    }
+
+    // The client still owns the open file description and may truncate it
+    // after the check above. Mapping it would turn that race into SIGBUS, so
+    // take a bounded snapshot first. A positional read also matches mmap's
+    // offset-zero semantics without changing the shared file offset.
+    let mut bytes = vec![0; size];
+    if let Err(err) = file.read_exact_at(&mut bytes, 0) {
+        warn!("Failed to read virtual keyboard keymap: {err}");
+        return None;
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
         Err(err) => {
-            warn!("Failed to map virtual keyboard keymap: {err:?}");
+            warn!("Virtual keyboard keymap is not valid UTF-8: {err}");
             return None;
         }
     };
 
-    Some(keymap)
+    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    match xkb::Keymap::new_from_string(
+        &context,
+        text,
+        xkb::KEYMAP_FORMAT_TEXT_V1,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    ) {
+        Some(keymap) => Some(keymap),
+        None => {
+            warn!("Failed to compile virtual keyboard keymap");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::OpenOptions;
+    use std::io::{Seek, SeekFrom, Write};
+
+    use super::*;
+
+    const MINIMAL_KEYMAP: &str = r#"xkb_keymap {
+        xkb_keycodes "minimal" {
+            minimum = 8;
+            maximum = 255;
+            <ESC> = 9;
+        };
+        xkb_types "minimal" {
+            type "ONE_LEVEL" {
+                modifiers = None;
+                map[None] = Level1;
+            };
+        };
+        xkb_compatibility "minimal" {};
+        xkb_symbols "minimal" {
+            key <ESC> { [ Escape ] };
+        };
+    };"#;
+
+    fn keymap_fd(contents: &[u8]) -> OwnedFd {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(contents).unwrap();
+        file.into()
+    }
+
+    #[test]
+    fn a_declared_length_past_eof_is_refused() {
+        assert!(compile_keymap(keymap_fd(b"short"), 6).is_none());
+    }
+
+    #[test]
+    fn zero_and_unbounded_sizes_are_refused() {
+        let fd = keymap_fd(MINIMAL_KEYMAP.as_bytes());
+        assert!(compile_keymap(fd, 0).is_none());
+
+        let fd = keymap_fd(MINIMAL_KEYMAP.as_bytes());
+        assert!(compile_keymap(fd, MAX_KEYMAP_SIZE + 1).is_none());
+
+        let fd = keymap_fd(MINIMAL_KEYMAP.as_bytes());
+        assert!(compile_keymap(fd, u32::MAX as usize).is_none());
+    }
+
+    #[test]
+    fn a_valid_keymap_is_read_from_offset_zero() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(MINIMAL_KEYMAP.as_bytes()).unwrap();
+        file.seek(SeekFrom::Start(3)).unwrap();
+
+        assert!(compile_keymap(file.into(), MINIMAL_KEYMAP.len()).is_some());
+    }
+
+    #[test]
+    fn trailing_bytes_outside_the_declared_length_are_ignored() {
+        let mut contents = MINIMAL_KEYMAP.as_bytes().to_vec();
+        contents.extend_from_slice(b"trailing bytes");
+        let fd = keymap_fd(&contents);
+
+        assert!(compile_keymap(fd, MINIMAL_KEYMAP.len()).is_some());
+    }
+
+    #[test]
+    fn a_file_truncated_before_the_size_check_is_refused() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(MINIMAL_KEYMAP.as_bytes()).unwrap();
+        file.set_len(4).unwrap();
+
+        assert!(compile_keymap(file.into(), MINIMAL_KEYMAP.len()).is_none());
+    }
+
+    #[test]
+    fn a_write_only_descriptor_is_refused() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), MINIMAL_KEYMAP.as_bytes()).unwrap();
+        let write_only = OpenOptions::new().write(true).open(file.path()).unwrap();
+
+        assert!(compile_keymap(write_only.into(), MINIMAL_KEYMAP.len()).is_none());
+    }
+
+    #[test]
+    fn a_non_regular_descriptor_is_refused() {
+        let (mut sender, receiver) = std::os::unix::net::UnixStream::pair().unwrap();
+        sender.write_all(MINIMAL_KEYMAP.as_bytes()).unwrap();
+
+        assert!(compile_keymap(receiver.into(), MINIMAL_KEYMAP.len()).is_none());
+    }
+
+    #[test]
+    fn invalid_utf8_and_malformed_xkb_are_refused() {
+        assert!(compile_keymap(keymap_fd(&[0xff, 0xfe, 0xfd]), 3).is_none());
+        assert!(compile_keymap(keymap_fd(b"not an xkb keymap"), 17).is_none());
+    }
 }
