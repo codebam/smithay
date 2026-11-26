@@ -317,6 +317,14 @@ additionally drops the buffers cached for copying between a render and a target 
 
 ### Bugfixes
 
+`zwp_virtual_keyboard_v1.keymap` no longer maps a client-supplied descriptor for
+an unchecked length. A declared size past EOF, or a client truncating the file
+between validation and use, could fault with `SIGBUS` and take down the
+compositor. Keymaps are now bounded to 1 MiB, required to be regular files, and
+copied into an owned buffer before compilation; invalid descriptors, short
+reads, non-UTF-8 data and malformed keymaps are refused without changing the
+previously accepted keymap.
+
 `LibinputInputBackend` now processes events libinput has queued without making its file descriptor
 readable: the `DeviceAdded` events for devices already present after `Libinput::udev_assign_seat` and
 `Libinput::resume`, and `DeviceRemoved` after `Libinput::suspend`. Previously these waited for the next
