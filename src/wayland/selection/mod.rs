@@ -50,6 +50,22 @@ pub trait SelectionHandler: Sized + SeatHandler {
         user_data: &Self::SelectionUserData,
     ) {
     }
+
+    /// Whether a client may be served from a client-owned selection right
+    /// now.
+    ///
+    /// Called from the offer's receive path when the selection backing the
+    /// offer is client-owned, which is the path `send_selection` never sees:
+    /// a client-owned source is talked to directly. Returning `false` refuses
+    /// the receive and drops the fd, exactly as an unknown mime is refused.
+    ///
+    /// The default serves always. A compositor that holds the session locked
+    /// refuses here, so a selection copied before the lock cannot be read back
+    /// through a data-control device while locked — the same refusal
+    /// `send_selection` already makes for its own offers.
+    fn allow_client_selection_receive(&self) -> bool {
+        true
+    }
 }
 
 /// The target for the selection request.
