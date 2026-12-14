@@ -25,6 +25,25 @@ impl SelectionSource {
     pub fn mime_types(&self) -> Vec<String> {
         self.provider.mime_types()
     }
+
+    /// Ask this source to write its `mime_type` data to `fd`.
+    ///
+    /// Unlike reading whatever selection the seat currently holds, this pins
+    /// the transfer to the source handed in: the selection may be replaced
+    /// before the caller gets round to asking, and a snapshot source is the
+    /// only handle that survives that. A mime the source does not offer is
+    /// reported as an error and nothing is written.
+    pub fn send_on_source(
+        &self,
+        mime_type: String,
+        fd: std::os::unix::io::OwnedFd,
+    ) -> Result<(), crate::wayland::selection::data_device::SelectionRequestError> {
+        if !self.provider.contains_mime_type(&mime_type) {
+            return Err(crate::wayland::selection::data_device::SelectionRequestError::InvalidMimetype);
+        }
+        self.provider.send(mime_type, fd);
+        Ok(())
+    }
 }
 
 /// Provider of the selection data.

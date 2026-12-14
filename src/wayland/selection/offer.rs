@@ -176,6 +176,10 @@ where
 
         if !self.source.contains_mime_type(&mime_type) {
             debug!("Denying a {object_name}.receive with invalid mime type");
+        } else if matches!(self.source, OfferReplySource::Client(_))
+            && !handle.allow_client_selection_receive()
+        {
+            debug!("Denying a {object_name}.receive: client selections are not served now");
         } else {
             match &self.source {
                 OfferReplySource::Client(source) => {

@@ -1315,6 +1315,18 @@ impl X11Wm {
         Ok(())
     }
 
+    /// Flush any buffered selection-owner announcements to the X server.
+    ///
+    /// `new_selection` only queues `SetSelectionOwner` requests on the
+    /// connection; they reach the server when the connection is flushed, which
+    /// otherwise happens on traffic the window manager happens to generate.
+    /// Callers that have just announced a selection should flush it so an
+    /// immediate X11 paste reads the new owner rather than a stale one. This
+    /// never waits for a reply: it writes what is buffered and returns.
+    pub fn flush_selections(&self) -> Result<(), ConnectionError> {
+        self.conn.flush()
+    }
+
     /// Request to transfer the active `selection` for the provided `mime_type` to the provided file descriptor.
     pub fn send_selection(
         &mut self,
