@@ -1958,6 +1958,8 @@ where
 
                         // When withdrawing a window, the EWMH spec says the WM should unset
                         // _NET_WM_DESKTOP to support legacy applications that may re-use windows.
+                        // Drop the surface state guard first: `set_space_assignment` takes it.
+                        drop(state);
                         surface.set_space_assignment(None)?;
                     }
                 }
